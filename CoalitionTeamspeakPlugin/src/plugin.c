@@ -32,12 +32,16 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 #include <Windows.h>
 #include <knownfolders.h>
+#include <shlobj.h>
+#else
+#include <pthread.h>
+#endif
 #include <limits.h>
 #include <malloc.h>
 #include <math.h>
-#include <shlobj.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -128,8 +132,11 @@ static void logf(const char* fmt, ...)
 #else
 #define logf(...) ((void)0)
 #endif
-
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 #define PATH_SEP "\\"
+#else
+#define PATH_SEP "/"
+#endif
 /* Fixed-size processing chunk for radio path */
 #define RADIO_PROCESS_CHUNK 1024
 
@@ -158,10 +165,14 @@ static uint64              g_lastAutoConnectSch     = 0;
 /* Find channel by exact (or case-insensitive) name */
 static int confirm_autoconnect(const char* ip, const char* nickname)
 {
+    #if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
     char msg[512];
     _snprintf(msg, sizeof(msg), "Do you want to connect TeamSpeak to:\n\nServer: %s\nNickname: %s\n\nPress Yes to connect, No to cancel.", ip, nickname);
     int res = MessageBoxA(NULL, msg, "Arma Reforger Auto-Connect", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST);
     return (res == IDYES);
+    #else
+    return 0; /* non-Windows: always ignore (not implemented) */
+    #endif
 }
 
 static uint64 find_channel_by_name(uint64 sch, const char* name)
@@ -176,7 +187,7 @@ static uint64 find_channel_by_name(uint64 sch, const char* name)
     for (size_t i = 0; chList[i]; ++i) {
         char* nm = NULL;
         if (ts3Functions.getChannelVariableAsString(sch, chList[i], CHANNEL_NAME, &nm) == ERROR_ok && nm) {
-            int eq = (strcmp(nm, name) == 0) || (_stricmp ? _stricmp(nm, name) == 0 : 0);
+            int eq = stricmp(nm, name) == 0;
             ts3Functions.freeMemory(nm);
             if (eq) {
                 found = chList[i];
@@ -240,6 +251,7 @@ static void trim_inplace(char* s)
 --------------------------------------------------------------------------- */
 static void getDocumentsPath(char* outBuf, size_t bufSize)
 {
+    #if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
     PWSTR wpath = NULL;
     outBuf[0]   = '\0';
     if (SHGetKnownFolderPath(&FOLDERID_Documents, 0, NULL, &wpath) == S_OK && wpath) {
@@ -248,6 +260,13 @@ static void getDocumentsPath(char* outBuf, size_t bufSize)
             outBuf[conv] = '\0';
         CoTaskMemFree(wpath);
     }
+    #else
+    char *home_dir = getenv("HOME");
+    char *documents_path = ".steam/steam/steamapps/compatdata/1874880/pfx/drive_c/users/steamuser/Documents";
+    strncpy(outBuf, home_dir, strlen(home_dir) + 1);
+    strncat(outBuf, documents_path, strlen(outBuf) + 1);
+    outBuf[bufSize - 1] = '\0';
+    #endif  
 }
 static void ensureParentDirExists(const char* filePath)
 {
@@ -776,7 +795,11 @@ typedef struct {
 } DirectState;
 
 
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 static CRITICAL_SECTION g_directLock; /* guards insert-only; lookup is lock-free */
+#else
+static pthread_mutex_t  g_directLock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static DirectState      g_directStates[4096];
 static size_t           g_directCount = 0;
 
@@ -823,20 +846,32 @@ static DirectState* get_direct_state(anyID id)
     }
 
     /* Entry not found — insert under lock (rare: once per new client). */
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
     EnterCriticalSection(&g_directLock);
+#else
+    pthread_mutex_lock(&g_directLock);
+#endif
     /* Re-check after acquiring lock to avoid a double-insert race. */
     lo = 0; hi = g_directCount;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
         if (g_directStates[mid].id == id) {
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
             LeaveCriticalSection(&g_directLock);
+#else
+            pthread_mutex_unlock(&g_directLock);
+#endif
             return &g_directStates[mid];
         }
         if (g_directStates[mid].id < id) lo = mid + 1;
         else                             hi = mid;
     }
     if (g_directCount >= sizeof(g_directStates) / sizeof(g_directStates[0])) {
-        LeaveCriticalSection(&g_directLock);
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
+            LeaveCriticalSection(&g_directLock);
+#else
+            pthread_mutex_unlock(&g_directLock);
+#endif
         return &g_directStates[0]; /* array full */
     }
     DirectState* s = &g_directStates[g_directCount++];
@@ -865,7 +900,11 @@ static DirectState* get_direct_state(anyID id)
     /* Re-sort so future searches remain correct. */
     if (g_directCount > 1)
         qsort(g_directStates, g_directCount, sizeof(DirectState), cmp_direct_state_by_id);
-    LeaveCriticalSection(&g_directLock);
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
+        LeaveCriticalSection(&g_directLock);
+#else
+        pthread_mutex_unlock(&g_directLock);
+#endif
     /* Binary-search for the newly inserted entry (its position may have shifted). */
     lo = 0; hi = g_directCount;
     while (lo < hi) {
@@ -1347,7 +1386,7 @@ static void update_von_active_flag(uint64 sch)
         uint64 myCh    = 0;
         char*  curName = NULL;
         if (ts3Functions.getClientID(sch, &me) == ERROR_ok && me != 0 && ts3Functions.getChannelOfClient(sch, me, &myCh) == ERROR_ok && myCh && ts3Functions.getChannelVariableAsString(sch, myCh, CHANNEL_NAME, &curName) == ERROR_ok && curName) {
-            active = (strcmp(curName, g_SD_chanName) == 0 || (_stricmp ? _stricmp(curName, g_SD_chanName) == 0 : 0));
+            active = stricmp(curName, g_SD_chanName) == 0;
             ts3Functions.freeMemory(curName);
         }
     }
@@ -1571,7 +1610,7 @@ static void try_ensure_move(uint64 sch)
     if (ts3Functions.getChannelOfClient(sch, myID, &myCh) == ERROR_ok && myCh) {
         char* curName = NULL;
         if (ts3Functions.getChannelVariableAsString(sch, myCh, CHANNEL_NAME, &curName) == ERROR_ok && curName) {
-            int already = (strcmp(curName, g_SD_chanName) == 0 || (_stricmp ? _stricmp(curName, g_SD_chanName) == 0 : 0));
+            int already = stricmp(curName, g_SD_chanName) == 0;
             ts3Functions.freeMemory(curName);
             if (already) {
                 g_moveBackoffMs   = MOVE_BACKOFF_MIN_MS;
@@ -1589,7 +1628,7 @@ static void try_ensure_move(uint64 sch)
     for (size_t i = 0; chList[i]; ++i) {
         char* name = NULL;
         if (ts3Functions.getChannelVariableAsString(sch, chList[i], CHANNEL_NAME, &name) == ERROR_ok && name) {
-            if (strcmp(name, g_SD_chanName) == 0 || (_stricmp ? _stricmp(name, g_SD_chanName) == 0 : 0))
+            if (stricmp(name, g_SD_chanName) == 0)
                 target = chList[i];
             ts3Functions.freeMemory(name);
             if (target)
@@ -1654,7 +1693,7 @@ static void try_return_to_previous(uint64 sch)
     } else if (g_SD_chanName[0]) {
         char* nm = NULL;
         if (ts3Functions.getChannelVariableAsString(sch, curCh, CHANNEL_NAME, &nm) == ERROR_ok && nm) {
-            inGameChannel = (strcmp(nm, g_SD_chanName) == 0) || (_stricmp ? _stricmp(nm, g_SD_chanName) == 0 : 0);
+            inGameChannel = stricmp(nm, g_SD_chanName) == 0;
             ts3Functions.freeMemory(nm);
         }
     }
@@ -1691,7 +1730,11 @@ static void try_return_to_previous(uint64 sch)
 /* ---------------------------------------------------------------------------
    Worker thread: file reloads + moves + mic state
 --------------------------------------------------------------------------- */
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 static HANDLE        g_workerThread = NULL;
+#else
+static pthread_t     g_workerThread = NULL;
+#endif
 static volatile long g_workerQuit   = 0;
 
 static unsigned long g_nextVonReloadTick    = 0;
@@ -1943,7 +1986,11 @@ static void update_direct_states_in_worker(void)
     }
 }
 
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 static unsigned long WINAPI worker_main(LPVOID param)
+#else
+static void* worker_main(void* param)
+#endif
 {
     (void)param;
 
@@ -2091,6 +2138,7 @@ static unsigned long WINAPI worker_main(LPVOID param)
 /* ---------------------------------------------------------------------------
    TS3 exports (metadata)
 --------------------------------------------------------------------------- */
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
 static int wcharToUtf8(const wchar_t* str, char** result)
 {
     int outlen = WideCharToMultiByte(CP_UTF8, 0, str, -1, 0, 0, 0, 0);
@@ -2104,12 +2152,16 @@ static int wcharToUtf8(const wchar_t* str, char** result)
     }
     return 0;
 }
+#endif
+
 PLUGINS_EXPORTDLL const char* ts3plugin_name()
 {
     static char* result = NULL;
     if (!result) {
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
         const wchar_t* name = L"Coalition TeamSpeak Plugin";
         if (wcharToUtf8(name, &result) == -1)
+#endif
             result = "Coalition TeamSpeak Plugin";
     }
     return result;
@@ -2186,8 +2238,12 @@ PLUGINS_EXPORTDLL int ts3plugin_init()
     read_serverdata_from_disk();
     write_serverdata_if_changed(0);
 
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
     InterlockedExchange(&g_workerQuit, 0);
     g_workerThread = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
+#else
+    pthread_create(&g_workerThread, NULL, worker_main, NULL);
+#endif
 
 
     // Safety: ensure mic is not left closed
@@ -2213,8 +2269,12 @@ PLUGINS_EXPORTDLL void ts3plugin_shutdown()
 
     InterlockedExchange(&g_workerQuit, 1);
     if (g_workerThread) {
+#if defined(WIN32) || defined(__WIN32__) || defined(_WIN32)
         WaitForSingleObject(g_workerThread, 3000);
         CloseHandle(g_workerThread);
+#else
+        pthread_join(g_workerThread, NULL);
+#endif
         g_workerThread = NULL;
     }
     if (g_vonBuf) {

@@ -2,7 +2,7 @@
 # Makefile to build TeamSpeak 3 Client Test Plugin
 #
 
-CFLAGS = -c -O2 -Wall -fPIC
+CFLAGS = -c -O2 -Wall -fPIC -w
 
 all: test_plugin
 
